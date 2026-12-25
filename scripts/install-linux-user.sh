@@ -9,27 +9,33 @@ mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
 cd "$ROOT_DIR"
 go build -o "$BIN_DIR/download-sorter" ./cmd/download-sorter
 
+if [[ -f "$SYSTEMD_DIR/download-sorter.timer" ]]; then
+  systemctl --user daemon-reload
+  systemctl --user disable --now download-sorter.timer
+  rm -- "$SYSTEMD_DIR/download-sorter.timer"
+fi
+
+if systemctl --user is-active --quiet download-sorter.service; then
+  systemctl --user stop download-sorter.service
+fi
+
 cat > "$SYSTEMD_DIR/download-sorter.service" <<'UNIT'
 [Unit]
-Description=Sort files in Downloads
+Description=Download Sorter with HTTP status
 
 [Service]
-Type=oneshot
-ExecStart=%h/.local/bin/download-sorter
-UNIT
-
-cat > "$SYSTEMD_DIR/download-sorter.timer" <<'UNIT'
-[Unit]
-Description=Run Download Sorter hourly
-
-[Timer]
-OnCalendar=hourly
-Persistent=true
+Type=simple
+ExecStart=%h/.local/bin/download-sorter -daemon -interval 5m -http-addr 127.0.0.1:8080
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
 
 [Install]
-WantedBy=timers.target
+WantedBy=default.target
 UNIT
 
 systemctl --user daemon-reload
-systemctl --user enable --now download-sorter.timer
-echo "Installed. Check with: systemctl --user list-timers"
+systemctl --user enable --now download-sorter.service
+echo "Installed. Check with: systemctl --user status download-sorter.service"
+echo "Dashboard: http://127.0.0.1:8080/"
+echo "Status API: http://127.0.0.1:8080/status"

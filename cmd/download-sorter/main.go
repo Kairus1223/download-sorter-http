@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var categories = map[string][]string{
@@ -27,34 +28,60 @@ func main() {
 	defaultDir := filepath.Join(home, "Downloads")
 	dir := flag.String("dir", defaultDir, "directory to organize (default: ~/Downloads)")
 	dryRun := flag.Bool("dry-run", false, "show planned moves without changing files")
+	daemon := flag.Bool("daemon", false, "run continuously with the HTTP status endpoint")
+	interval := flag.Duration("interval", 5*time.Minute, "delay between daemon scans")
+	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "HTTP status address in daemon mode")
 	flag.Parse()
 
-	if err := organize(*dir, *dryRun); err != nil {
+	if *daemon {
+		if err := runDaemon(*dir, *dryRun, *interval, *httpAddr); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	if _, err := organize(*dir, *dryRun); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func organize(dir string, dryRun bool) error {
+type runStats struct {
+	ScannedEntries  int
+	RecognizedFiles int
+	Processed       int
+	Planned         int
+	Skipped         int
+	Errors          int
+	ByCategory      map[string]int
+}
+
+func newRunStats() runStats {
+	byCategory := make(map[string]int, len(categories))
+	for category := range categories {
+		byCategory[category] = 0
+	}
+	return runStats{ByCategory: byCategory}
+}
+
+func organize(dir string, dryRun bool) (runStats, error) {
+	result := newRunStats()
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return fmt.Errorf("resolve directory: %w", err)
+		return result, fmt.Errorf("resolve directory: %w", err)
 	}
 
 	info, err := os.Stat(absDir)
 	if err != nil {
-		return fmt.Errorf("open downloads directory: %w", err)
+		return result, fmt.Errorf("open downloads directory: %w", err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("%q is not a directory", absDir)
+		return result, fmt.Errorf("%q is not a directory", absDir)
 	}
 
 	entries, err := os.ReadDir(absDir)
 	if err != nil {
-		return fmt.Errorf("read downloads directory: %w", err)
+		return result, fmt.Errorf("read downloads directory: %w", err)
 	}
-
-	var scanned, matched, moved, failed int
-	skipped := 0
 
 	mode := "MOVE"
 	if dryRun {
@@ -63,63 +90,66 @@ func organize(dir string, dryRun bool) error {
 	fmt.Printf("Download Sorter [%s]\nDirectory: %s\n", mode, absDir)
 
 	for _, entry := range entries {
-		scanned++
+		result.ScannedEntries++
 
 		// Only process regular files. Directories and symlinks are left untouched.
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			skipped++
+			result.Skipped++
 			continue
 		}
 
 		category := categoryFor(entry.Name())
 		if category == "" {
-			skipped++
+			result.Skipped++
 			continue
 		}
-		matched++
+		result.RecognizedFiles++
 
 		source := filepath.Join(absDir, entry.Name())
 		targetDir := filepath.Join(absDir, category)
 		if !dryRun {
 			if err := os.MkdirAll(targetDir, 0o755); err != nil {
-				failed++
+				result.Errors++
 				fmt.Fprintf(os.Stderr, "ERROR: cannot create destination directory for %q: %v\n", entry.Name(), err)
 				continue
 			}
 		}
 		target, err := uniqueDestination(targetDir, entry.Name())
 		if err != nil {
-			failed++
+			result.Errors++
 			fmt.Fprintf(os.Stderr, "ERROR: cannot choose destination for %q: %v\n", entry.Name(), err)
 			continue
 		}
 
 		if dryRun {
 			fmt.Printf("[planned] %s -> %s\n", source, target)
-			moved++
+			result.Planned++
 			continue
 		}
 
 		if err := moveFile(source, target); err != nil {
-			failed++
+			result.Errors++
 			fmt.Fprintf(os.Stderr, "ERROR: cannot move %q: %v\n", entry.Name(), err)
 			continue
 		}
 		fmt.Printf("[moved] %s -> %s\n", entry.Name(), filepath.Base(target))
-		moved++
+		result.Processed++
+		result.ByCategory[category]++
 	}
 
 	action := "moved"
+	count := result.Processed
 	if dryRun {
 		action = "planned"
+		count = result.Planned
 	}
 	fmt.Println("---- Summary ----")
-	fmt.Printf("Scanned entries: %d\n", scanned)
-	fmt.Printf("Recognized files: %d\n", matched)
-	fmt.Printf("Files %s: %d\n", action, moved)
-	fmt.Printf("Skipped entries: %d\n", skipped)
-	fmt.Printf("Errors: %d\n", failed)
-	return nil
+	fmt.Printf("Scanned entries: %d\n", result.ScannedEntries)
+	fmt.Printf("Recognized files: %d\n", result.RecognizedFiles)
+	fmt.Printf("Files %s: %d\n", action, count)
+	fmt.Printf("Skipped entries: %d\n", result.Skipped)
+	fmt.Printf("Errors: %d\n", result.Errors)
+	return result, nil
 }
 
 func categoryFor(name string) string {
